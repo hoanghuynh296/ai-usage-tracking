@@ -87,8 +87,34 @@ struct AccountUsage: Codable {
     /// Stable identity matching StoredAccount.key ("provider:email").
     var key: String { "\(provider):\(email)" }
 
+    /// Actual usable remaining % right now: the 5h session remaining %, as long
+    /// as the weekly limit is not exhausted (`> 0%`).
+    var usableRemainingPercent: Double? {
+        guard error == nil else { return nil }
+        if let weekly = weeklyMetric, max(0, 100 - weekly.percent) <= 0 {
+            return nil
+        }
+        if let fiveHour = fiveHourMetric {
+            return max(0, min(100, 100 - fiveHour.percent))
+        }
+        return headlineMetric.map { max(0, min(100, 100 - $0.percent)) }
+    }
     /// The metric closest to its limit — the account's most-at-risk number.
     var worstMetric: Metric? { metrics.max { $0.percent < $1.percent } }
+
+    /// Current 5-hour / session window metric (most-at-risk if multiple groups).
+    var fiveHourMetric: Metric? {
+        metrics
+            .filter { $0.priority == 0 || $0.label == "Session" || $0.label.localizedCaseInsensitiveContains("5h") }
+            .max { $0.percent < $1.percent }
+    }
+
+    /// Weekly window metric (most-at-risk if multiple groups/models).
+    var weeklyMetric: Metric? {
+        metrics
+            .filter { $0.priority == 2 || $0.priority == 3 || $0.label.localizedCaseInsensitiveContains("week") }
+            .max { $0.percent < $1.percent }
+    }
 
     /// The number to headline on the ring: the "current" window that each
     /// provider tags with the lowest priority (Session for Claude, 5-hour for

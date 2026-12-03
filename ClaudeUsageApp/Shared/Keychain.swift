@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Security
 
 /// Keychain access via the `security` CLI. Claude Code's credential item is
 /// ACL'd to processes the user has approved for `security`, which avoids a
@@ -108,7 +109,7 @@ enum Keychain {
                 if var acct = loadAccount(key: email) {
                     acct.provider = "claude"
                     saveAccount(acct)
-                    _ = run(["delete-generic-password", "-s", service, "-a", email])
+                    deleteKeychainItem(account: email)
                 } else {
                     keys.append("claude:\(email)")
                 }
@@ -127,22 +128,46 @@ enum Keychain {
         }
     }
 
+    private static func baseQuery(account: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+    }
+
+    private static func deleteKeychainItem(account: String) {
+        SecItemDelete(baseQuery(account: account) as CFDictionary)
+    }
+
     static func loadAccount(key: String) -> StoredAccount? {
-        let r = run(["find-generic-password", "-s", service, "-a", key, "-w"])
-        guard r.status == 0,
-              let data = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(StoredAccount.self, from: data)
+        var query = baseQuery(account: key)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecSuccess, let data = result as? Data {
+            return try? JSONDecoder().decode(StoredAccount.self, from: data)
+        }
+        return nil
     }
 
     static func saveAccount(_ account: StoredAccount) {
-        guard let data = try? JSONEncoder().encode(account),
-              let json = String(data: data, encoding: .utf8) else { return }
-        _ = run(["add-generic-password", "-U", "-s", service, "-a", account.key, "-w", json])
+        guard let data = try? JSONEncoder().encode(account) else { return }
+        let query = baseQuery(account: account.key)
+        let update: [String: Any] = [kSecValueData as String: data]
+        let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
+        if status == errSecItemNotFound {
+            var item = query
+            item[kSecValueData as String] = data
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            SecItemAdd(item as CFDictionary, nil)
+        }
         rememberKey(account.key)
     }
 
     static func deleteAccount(key: String) {
-        _ = run(["delete-generic-password", "-s", service, "-a", key])
+        deleteKeychainItem(account: key)
         let keys = (UserDefaults.standard.stringArray(forKey: keysKey) ?? []).filter { $0 != key }
         UserDefaults.standard.set(keys, forKey: keysKey)
     }

@@ -13,7 +13,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let model = PanelModel()
     private lazy var hosting = NSHostingController(rootView: UsagePanelView(model: model))
     private var panel: KeyablePanel!
-    private var clickMonitor: Any?
+    private var localClickMonitor: Any?
+    private var globalClickMonitor: Any?
     private var cancellables = Set<AnyCancellable>()
     private var refreshTimer: Timer?
     private var history = UsageHistory.load()
@@ -32,9 +33,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.onRefresh = { [weak self] in self?.refresh() }
         model.onAdd = { [weak self] id in self?.captureAccount(providerID: id) }
         model.onRemove = { [weak self] key in self?.removeAccount(key: key) }
+        model.onLayoutChange = { [weak self] in
+            DispatchQueue.main.async {
+                if self?.panel.isVisible == true { self?.layoutPanel() }
+            }
+        }
         model.onQuit = { NSApp.terminate(nil) }
 
-        panel = KeyablePanel(contentRect: NSRect(x: 0, y: 0, width: 344, height: 200),
+        panel = KeyablePanel(contentRect: NSRect(x: 0, y: 0, width: 376, height: 200),
                              styleMask: [.borderless, .nonactivatingPanel],
                              backing: .buffered, defer: false)
         panel.isOpaque = false
@@ -43,17 +49,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.level = .popUpMenu
         panel.hidesOnDeactivate = false
         panel.contentViewController = hosting
+        hosting.view.wantsLayer = true
+        hosting.view.layer?.cornerRadius = 16
+        hosting.view.layer?.cornerCurve = .continuous
+        hosting.view.layer?.masksToBounds = true
 
         // Re-anchor the panel's top edge whenever its content height changes
-        // (expanding a ring, or fresh data) so it grows downward, not up.
-        model.$selectedKey.dropFirst().sink { [weak self] _ in
-            DispatchQueue.main.async { self?.layoutPanel() }
-        }.store(in: &cancellables)
+        // (e.g. fresh data) so it grows downward, not up.
         model.$snapshot.dropFirst().sink { [weak self] _ in
             DispatchQueue.main.async { if self?.panel.isVisible == true { self?.layoutPanel() } }
         }.store(in: &cancellables)
 
         updateStatusTitle()
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                self?.updateStatusTitle()
+            }
+        }
         refreshTimer = Timer.scheduledTimer(withTimeInterval: Self.refreshInterval, repeats: true) { [weak self] _ in
             self?.refresh()
         }
@@ -70,11 +86,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: URL open (widget tap → panel)
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        guard let url = urls.first(where: { $0.scheme == "claudeusage" }) else { return }
-        let key = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-            .queryItems?.first(where: { $0.name == "account" })?.value
+        guard urls.contains(where: { $0.scheme == "claudeusage" }) else { return }
         DispatchQueue.main.async {
-            if let key { self.model.selectedKey = key }
             if !self.panel.isVisible { self.openPanel() } else { self.layoutPanel() }
             NSApp.activate(ignoringOtherApps: true)
             self.panel.makeKeyAndOrderFront(nil)
@@ -97,7 +110,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func closePanel() {
         panel.orderOut(nil)
-        if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
+        if let m = localClickMonitor { NSEvent.removeMonitor(m); localClickMonitor = nil }
+        if let m = globalClickMonitor { NSEvent.removeMonitor(m); globalClickMonitor = nil }
     }
 
     private func layoutPanel() {
@@ -105,14 +119,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let anchor = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
         hosting.view.layoutSubtreeIfNeeded()
         var size = hosting.view.fittingSize
-        size.width = 344
+        size.width = 376
         let x = min(anchor.minX, (button.window?.screen?.visibleFrame.maxX ?? anchor.maxX) - size.width - 8)
         let y = anchor.minY - 6 - size.height
         panel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
+        panel.invalidateShadow()
     }
 
     private func installClickMonitor() {
-        clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+        if let m = localClickMonitor { NSEvent.removeMonitor(m); localClickMonitor = nil }
+        if let m = globalClickMonitor { NSEvent.removeMonitor(m); globalClickMonitor = nil }
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self else { return event }
             let point = NSEvent.mouseLocation
             let onButton = self.statusButtonScreenRect()?.contains(point) ?? false
@@ -120,7 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return event
         }
         // Clicks in other apps dismiss it too.
-        NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             self?.closePanel()
         }
     }
@@ -154,22 +171,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateStatusTitle() {
-        let worst = (model.snapshot?.accounts ?? [])
-            .compactMap(\.headlineMetric)
-            .max { $0.percent < $1.percent }
-        guard let worst else {
-            statusItem.button?.title = "✳ –"
+        let accounts = model.snapshot?.accounts ?? []
+        guard !accounts.isEmpty else {
+            statusItem.button?.attributedTitle = NSAttributedString(string: "✳ –")
             return
         }
-        let color: NSColor = worst.percent >= 85 ? .systemRed
-            : worst.percent >= 60 ? .systemOrange : .labelColor
-        statusItem.button?.attributedTitle = NSAttributedString(
-            string: "✳ \(Int(worst.percent))%",
-            attributes: [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular),
-                .foregroundColor: color,
-            ]
-        )
+
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        let result = NSMutableAttributedString()
+        var first = true
+
+        for provider in Providers.all {
+            let group = accounts.filter { $0.provider == provider.id }
+            guard !group.isEmpty else { continue }
+
+            if !first {
+                result.append(NSAttributedString(string: "  ", attributes: [.font: font]))
+            }
+            first = false
+
+            if let icon = menuBarIcon(for: provider.id) {
+                let attachment = NSTextAttachment()
+                attachment.image = icon
+                attachment.bounds = CGRect(x: 0, y: -2.5, width: 13, height: 13)
+                result.append(NSAttributedString(attachment: attachment))
+                result.append(NSAttributedString(string: " ", attributes: [.font: font]))
+            }
+
+            if let best = group.compactMap(\.usableRemainingPercent).max() {
+                let color: NSColor = best <= 10 ? .systemRed
+                    : best <= 40 ? .systemYellow : .systemGreen
+                result.append(NSAttributedString(
+                    string: "\(Int(best))%",
+                    attributes: [.font: font, .foregroundColor: color]
+                ))
+            } else if group.contains(where: { $0.error == nil }) {
+                result.append(NSAttributedString(
+                    string: "0%",
+                    attributes: [.font: font, .foregroundColor: NSColor.systemRed]
+                ))
+            } else {
+                result.append(NSAttributedString(
+                    string: "–",
+                    attributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor]
+                ))
+            }
+        }
+
+        statusItem.button?.attributedTitle = result
+    }
+
+    private func menuBarIcon(for providerID: String) -> NSImage? {
+        let assetName: String
+        switch providerID {
+        case "claude": assetName = "ClaudeMark"
+        case "gemini": assetName = "AntigravityMark"
+        default: return nil
+        }
+        guard let src = NSImage(named: assetName) else { return nil }
+        let targetSize = NSSize(width: 13, height: 13)
+        let appearance = statusItem.button?.effectiveAppearance ?? NSApp.effectiveAppearance
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let tint: NSColor = isDark ? .white : .black
+
+        let tinted = NSImage(size: targetSize, flipped: false) { rect in
+            src.draw(in: rect)
+            tint.setFill()
+            rect.fill(using: .sourceIn)
+            return true
+        }
+        tinted.isTemplate = false
+        return tinted
     }
 
     // MARK: Account management
@@ -200,7 +272,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func removeAccount(key: String) {
         Keychain.deleteAccount(key: key)
-        if model.selectedKey == key { model.selectedKey = nil }
         refresh()
     }
 

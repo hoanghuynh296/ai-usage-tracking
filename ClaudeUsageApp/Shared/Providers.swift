@@ -274,13 +274,21 @@ struct GeminiProvider: AIProvider {
     static let authorizeURL = "https://accounts.google.com/o/oauth2/v2/auth"
     static let tokenURL = "https://oauth2.googleapis.com/token"
     static let apiBase = "https://cloudcode-pa.googleapis.com/v1internal"
+    static let dailyApiBase = "https://daily-cloudcode-pa.googleapis.com/v1internal"
     static let scope = "openid email profile https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/aicode"
-    static let userAgent = "antigravity/cli/1.0.16 (aidev_client; os_type=darwin; arch=arm64; auth_method=consumer)"
+    static let userAgent: String = {
+        #if arch(arm64)
+        let arch = "arm64"
+        #else
+        let arch = "amd64"
+        #endif
+        return "antigravity/hub/2.24.0 (aidev_client; os_type=darwin; arch=\(arch))"
+    }()
 
     // MARK: API
 
-    private func post<T: Decodable>(_ method: String, token: String, body: [String: Any]) async throws -> T {
-        var req = URLRequest(url: URL(string: "\(Self.apiBase):\(method)")!)
+    private func post<T: Decodable>(_ method: String, base: String = Self.apiBase, token: String, body: [String: Any]) async throws -> T {
+        var req = URLRequest(url: URL(string: "\(base):\(method)")!)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -304,6 +312,7 @@ struct GeminiProvider: AIProvider {
 
     private struct QuotaSummary: Decodable {
         struct Bucket: Decodable {
+            let bucketId: String?
             let displayName: String?
             let window: String?
             let resetTime: String?
@@ -331,36 +340,52 @@ struct GeminiProvider: AIProvider {
         return t.accessToken
     }
 
-    private func metrics(from summary: QuotaSummary) -> [AccountUsage.Metric] {
+    private func geminiMetrics(from summaries: [QuotaSummary]) -> [AccountUsage.Metric] {
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let iso = ISO8601DateFormatter()
-        var out: [AccountUsage.Metric] = []
-        for group in summary.groups ?? [] {
-            let g = shortGroup(group.displayName ?? "")
-            for bucket in group.buckets ?? [] {
-                guard let frac = bucket.remainingFraction else { continue }
-                out.append(AccountUsage.Metric(
-                    label: "\(g) · \(shortWindow(bucket.window, bucket.displayName))",
-                    percent: (1 - frac) * 100,
-                    resetsAt: bucket.resetTime.flatMap { iso.date(from: $0) },
-                    priority: bucket.window == "5h" ? 0 : (bucket.window == "weekly" ? 2 : 5)
-                ))
+        iso.formatOptions = [.withInternetDateTime]
+
+        let order = ["gemini-5h", "gemini-weekly", "argon-weekly", "3p-5h", "3p-weekly"]
+        var byKey: [String: AccountUsage.Metric] = [:]
+
+        for summary in summaries {
+            for group in summary.groups ?? [] {
+                let groupName = group.displayName ?? ""
+                let isArgonGroup = groupName == "Gemini 4 Argon"
+                for bucket in group.buckets ?? [] {
+                    guard let frac = bucket.remainingFraction else { continue }
+                    let id = bucket.bucketId ?? ""
+                    let reset = bucket.resetTime.flatMap { isoFrac.date(from: $0) ?? iso.date(from: $0) }
+                    let used = max(0, min(100, (1 - frac) * 100))
+
+                    let mapping: (key: String, label: String, priority: Int)?
+                    if id == "gemini-5h" || (!isArgonGroup && groupName.localizedCaseInsensitiveContains("gemini") && bucket.window == "5h") {
+                        mapping = ("gemini-5h", "Session", 0)
+                    } else if id == "gemini-weekly" || (!isArgonGroup && groupName.localizedCaseInsensitiveContains("gemini") && bucket.window == "weekly") {
+                        mapping = ("gemini-weekly", "Weekly", 2)
+                    } else if isArgonGroup && bucket.window == "weekly"
+                                || id == "gemini-argon-wtu-weekly" || id == "gemini-argon-weekly" {
+                        mapping = ("argon-weekly", "Argon Weekly", 3)
+                    } else if id == "3p-5h" {
+                        mapping = ("3p-5h", "Claude", 4)
+                    } else if id == "3p-weekly" {
+                        mapping = ("3p-weekly", "Claude Weekly", 5)
+                    } else {
+                        mapping = nil
+                    }
+
+                    guard let m = mapping, byKey[m.key] == nil else { continue }
+                    byKey[m.key] = AccountUsage.Metric(
+                        label: m.label,
+                        percent: used,
+                        resetsAt: reset,
+                        priority: m.priority
+                    )
+                }
             }
         }
-        return out
-    }
-
-    private func shortGroup(_ name: String) -> String {
-        if name.localizedCaseInsensitiveContains("gemini") { return "Gemini" }
-        if name.localizedCaseInsensitiveContains("claude") { return "Claude/GPT" }
-        return name
-    }
-
-    private func shortWindow(_ window: String?, _ displayName: String?) -> String {
-        switch window {
-        case "weekly": return "Week"
-        case "5h": return "5h"
-        default: return displayName ?? "Limit"
-        }
+        return order.compactMap { byKey[$0] }
     }
 
     private func planName(from load: LoadResponse) -> String {
@@ -429,10 +454,18 @@ struct GeminiProvider: AIProvider {
                 }
             }
             guard let project else { return failure("No project id — re-add via Add Account ▸ Antigravity") }
-            let summary: QuotaSummary = try await post("retrieveUserQuotaSummary", token: token,
-                                                       body: ["project": project])
+            // Query daily host first (where Antigravity usage is counted),
+            // then supplement from production host if either Gemini pool is missing.
+            let daily: QuotaSummary = try await post("retrieveUserQuotaSummary", base: Self.dailyApiBase,
+                                                     token: token, body: ["project": project])
+            var parsed = geminiMetrics(from: [daily])
+            if parsed.count < 5,
+               let prod: QuotaSummary = try? await post("retrieveUserQuotaSummary", base: Self.apiBase,
+                                                        token: token, body: ["project": project]) {
+                parsed = geminiMetrics(from: [daily, prod])
+            }
             return AccountUsage(provider: id, email: acct.email, plan: acct.plan,
-                                metrics: metrics(from: summary), error: nil)
+                                metrics: parsed, error: nil)
         } catch FetchError.unauthorized {
             return failure("Access denied — remove and re-add via Add Account ▸ Antigravity")
         } catch FetchError.http(let code) {

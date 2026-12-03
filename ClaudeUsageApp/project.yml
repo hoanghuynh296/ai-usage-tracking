@@ -1,11 +1,11 @@
 name: ClaudeUsage
 options:
-  bundleIdPrefix: dev.manishkumar
+  bundleIdPrefix: dev.hoanghuynh
   deploymentTarget:
     macOS: "14.0"
 settings:
   base:
-    DEVELOPMENT_TEAM: V4G7W2HGMF
+    DEVELOPMENT_TEAM: HGCFCY9S6S
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "5.9"
 targets:
@@ -20,14 +20,14 @@ targets:
       properties:
         CFBundleDisplayName: AI Usage
         LSUIElement: true
-        CFBundleVersion: "23"
+        CFBundleVersion: "45"
         CFBundleShortVersionString: "1.3"
         CFBundleURLTypes:
-          - CFBundleURLName: dev.manishkumar.claudeusage
+          - CFBundleURLName: dev.hoanghuynh.claudeusage
             CFBundleURLSchemes: [claudeusage]
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.manishkumar.claudeusage
+        PRODUCT_BUNDLE_IDENTIFIER: dev.hoanghuynh.claudeusage
         PRODUCT_NAME: AI Usage
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     dependencies:
@@ -52,7 +52,7 @@ targets:
       path: Widget/Info.plist
       properties:
         CFBundleDisplayName: AI Usage
-        CFBundleVersion: "23"
+        CFBundleVersion: "45"
         CFBundleShortVersionString: "1.3"
         EXAppExtensionAttributes:
           EXExtensionPointIdentifier: com.apple.widgetkit-extension
@@ -61,4 +61,4 @@ targets:
         # Fresh bundle id: chronod cached a broken descriptor for the old
         # ".widget" id (from the AppIntentConfiguration era) and TCC blocks
         # clearing its DB, so a new id forces a clean re-extraction.
-        PRODUCT_BUNDLE_IDENTIFIER: dev.manishkumar.claudeusage.usagewidget
+        PRODUCT_BUNDLE_IDENTIFIER: dev.hoanghuynh.claudeusage.usagewidget
